@@ -1,0 +1,201 @@
+# Personal AI Autocomplete Gateway
+
+A Python/FastAPI backend that serves code completions to an editor. It parses FIM
+(fill-in-the-middle) prompts, builds a searchable index of a codebase, ranks the most
+relevant code with a from-scratch BM25 implementation, and injects that context into a
+language model prompt.
+
+Built to answer one question: *how does the backend behind an autocomplete product
+actually work?* No pre-built RAG framework, no vector database, no agent library — the
+index, the ranking, and the caching are implemented directly on SQLite.
+
+```
+Editor (Continue)  ──HTTP──▶  FastAPI gateway  ──HTTPS──▶  Gemini / Codestral
+                            │
+                            ├─ FIM parsing
+                            ├─ TTL + LRU cache
+                            ├─ SQLite code index (BM25)
+                            └─ JSONL request log
+```
+
+---
+
+## What it does
+
+- **`POST /v1/completions`** — OpenAI-compatible endpoint that the Continue extension
+  calls on every pause in typing.
+- **`POST /v1/index`** — walks a repository, splits Python files into function/class
+  chunks, and writes an inverted index.
+- **Context injection** — at completion time, the gateway builds a query from the code
+  around the cursor, retrieves the top 6 chunks, and puts them in a `<repo_context>`
+  block in the prompt.
+
+The result is a suggestion that follows the conventions of *your* codebase instead of
+generic boilerplate:
+
+```python
+# prompt typed by the developer
+@router.post("/upload")
+async def upload(
+
+# completion produced with repo context
+file: UploadFile = File(...),
+):
+```
+
+---
+
+## Request lifecycle
+
+1. **Parse** — Continue sends `<fim_prefix>…<fim_suffix>…<fim_middle>`. These are split
+   back into real prefix/suffix; passing the raw string to a model produces garbage.
+2. **Trim** — prefix capped at 4,000 chars, suffix at 1,000.
+3. **Cache lookup** — SHA-256 of `(prefix, suffix, max_tokens, temperature)`, 120 s TTL,
+   256-entry LRU.
+4. **Retrieve** — build a query from the last 6 lines, run BM25 over the index filtered
+   by language, apply a path/name boost, cap the result at 1,800 chars.
+5. **Generate** — call the provider, clean the output, store it in the cache, append one
+   JSON line to `logs/requests.jsonl`.
+
+---
+
+## Design decisions
+
+| Decision | Alternative | Why |
+|---|---|---|
+| SQLite + hand-written BM25 | pgvector / Chroma / embeddings | Zero dependencies, no download, and ranking is measurable. Lexical recall is the known trade-off. |
+| Chunk per function/class (Python AST) | Fixed line windows | Keeps units semantically whole; a 200-line file pasted into a prompt is mostly noise. |
+| SHA-1 per file for incremental re-index | mtime comparison | mtime changes on checkout/copy; content hashes don't. |
+| In-process TTL + LRU cache | Redis | One user, one process. A cache server would add an operational dependency for no gain. |
+| Retrieval after the cache lookup | Always retrieve | Cache hits stay at ~0 ms; only misses pay the index cost. |
+| `journal_mode=DELETE` | WAL | WAL produced a 1.7 GB uncheckpointed journal under a single long transaction. DELETE is self-cleaning here. |
+| Commit every 200 files while indexing | One transaction per repo | Bounds memory and makes the run resumable. |
+
+---
+
+## Data model
+
+Four tables in one SQLite file:
+
+```
+files     (id, path, lang, size, mtime, sha1)
+chunks    (id, file_id, kind, name, start_line, end_line, text, n_tokens)
+postings  (token, chunk_id, tf)          -- the inverted index
+meta      (key, value)
+```
+
+`postings` is what makes retrieval O(lookups) instead of a table scan. `n_tokens` exists
+so BM25 can normalise by chunk length.
+
+**BM25 used here:**
+
+```
+score = Σ idf(term) × tf·(k1+1) / (tf + k1·(1 - b + b·dl/avgdl))
+idf   = ln(1 + (N - df + 0.5) / (df + 0.5)),  k1 = 1.5, b = 0.75
+```
+
+followed by a bounded re-rank: `× (1 + 0.5·name_overlap + 0.25·path_overlap)`, max `2.0`.
+
+---
+
+## API
+
+| Method | Path | Purpose |
+|---|---|---|
+| `POST` | `/v1/completion` | Simple `{prefix, suffix, language}` interface |
+| `POST` | `/v1/completions` | OpenAI-compatible (what the editor calls) |
+| `POST` | `/v1/index` | Index a repository folder |
+| `GET` | `/v1/index/status` | Files, chunks, tokens, size, repos in the index |
+| `GET` | `/health` | Provider, model, cache size, RAG state |
+
+Every completion response carries `x-latency-ms` and `x-cache` (`hit` / `miss`) headers.
+
+---
+
+## Performance
+
+Measured locally (Windows, one user, free-tier provider):
+
+| Metric | Value |
+|---|---|
+| Retrieval (SQLite BM25, ~40 chunks) | ~40-80 ms |
+| Cache hit | < 1 ms |
+| End-to-end (provider call included) | ~1.3-1.5 s |
+| Index build (7-file repo) | 0.02 s |
+| Index size (9 files / 41 chunks) | 104 KB |
+
+> TODO: replace with `python bench.py` output (p50/p95) and real cache hit rate from
+> `logs/requests.jsonl`.
+
+The end-to-end number is dominated by the free-tier LLM call. Retrieval was deliberately
+kept off the critical path for cache hits.
+
+---
+
+## What broke, and what I changed
+
+Kept here on purpose — these were the real engineering problems.
+
+1. **Index took 47 minutes and produced a 1.7 GB WAL.** Cause: every row written in one
+   transaction. Fix: commit every 200 files; switch off WAL.
+2. **`database is locked`.** Cause: a stale process holding the file while a second
+   indexer ran. Fix: `busy_timeout` + a 30 s timeout, plus a lock around the endpoint.
+3. **27,835 files indexed from a 6-file repo.** Cause: `.md`/`.json` were in the
+   extension allowlist and a `docs/` folder was walked. Fix: code-only extensions,
+   expanded ignore list, hard `MAX_FILES` stop.
+4. **A Python prompt returned TypeScript.** Cause: lexical ranking is language-blind.
+   Fix: filter on `files.lang` inside the SQL, and recompute idf/avgdl on the filtered
+   subset.
+5. **Two repos collided on `app/main.py`.** Cause: paths stored relative to root. Fix:
+   prefix paths with the repository name.
+
+---
+
+## Limitations
+
+- Lexical retrieval only: `login` will not find `authenticate`. Embeddings are the fix;
+  unmeasured here, so not implemented.
+- Single-writer SQLite: fine for one user, not for concurrency.
+- Latency is provider-bound (~1.3 s on the free tier), not retrieval-bound.
+- Language detection for filtering is Python-only; other languages search unfiltered.
+- The cache key ignores retrieved context, so a changed index can serve a stale answer
+  for up to 120 s.
+
+---
+
+## Run locally
+
+```powershell
+cd ai-auto-complete\backend
+uv venv
+uv pip install fastapi uvicorn httpx python-dotenv
+```
+
+`.env`:
+
+```env
+PROVIDER=gemini          # or mock, codestral
+GEMINI_API_KEY=...
+GEMINI_MODEL=gemini-3.5-flash-lite
+RAG=1
+```
+
+```powershell
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --port 8000
+```
+
+Index a repository, then inspect retrieval:
+
+```powershell
+cd ..
+.\backend\.venv\Scripts\python.exe -m rag.indexer "W:\path\to\repo"
+.\backend\.venv\Scripts\python.exe -m rag.search "upload file" --lang python -k 3
+```
+
+---
+
+## Stack
+
+Python 3.14 · FastAPI · Pydantic · httpx · SQLite · uv · Continue (editor extension)
+
+No RAG framework, no vector database, no ORM.

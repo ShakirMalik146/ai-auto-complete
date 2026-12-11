@@ -1,0 +1,2 @@
+# Keep uv's package cache on W:, never C:.
+cache-dir = "W:/tools/uv-cache"
