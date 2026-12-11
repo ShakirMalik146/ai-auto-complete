@@ -10,13 +10,26 @@ actually work?* No pre-built RAG framework, no vector database, no agent library
 index, the ranking, and the caching are implemented directly on SQLite.
 
 ```
-Editor (Continue)  ──HTTP──▶  FastAPI gateway  ──HTTPS──▶  Gemini / Codestral
+Editor (Continue) ──HTTP──▶ FastAPI gateway ──HTTPS──▶ Gemini / Codestral
                             │
                             ├─ FIM parsing
                             ├─ TTL + LRU cache
                             ├─ SQLite code index (BM25)
                             └─ JSONL request log
 ```
+
+---
+
+## Demo
+
+Same prompt and same model, the only difference is whether retrieved repo context was
+injected:
+
+![RAG off vs on](docs/demo.png)
+
+Retrieval cost is real but small:
+
+![benchmark](docs/bench.png)
 
 ---
 
@@ -41,7 +54,6 @@ async def upload(
 # completion produced with repo context
 file: UploadFile = File(...),
 ):
-```
 
 ---
 
@@ -90,11 +102,11 @@ so BM25 can normalise by chunk length.
 **BM25 used here:**
 
 ```
-score = Σ idf(term) × tf·(k1+1) / (tf + k1·(1 - b + b·dl/avgdl))
+score = sum idf(term) * tf*(k1+1) / (tf + k1*(1 - b + b*dl/avgdl))
 idf   = ln(1 + (N - df + 0.5) / (df + 0.5)),  k1 = 1.5, b = 0.75
 ```
 
-followed by a bounded re-rank: `× (1 + 0.5·name_overlap + 0.25·path_overlap)`, max `2.0`.
+followed by a bounded re-rank: `× (1 + 0.5*name_overlap + 0.25*path_overlap)`, max `2.0`.
 
 ---
 
@@ -114,21 +126,22 @@ Every completion response carries `x-latency-ms` and `x-cache` (`hit` / `miss`) 
 
 ## Performance
 
-Measured locally (Windows, one user, free-tier provider):
+`bench.py --runs 50`, Windows, one user, free-tier provider:
 
-| Metric | Value |
-|---|---|
-| Retrieval (SQLite BM25, ~40 chunks) | ~40-80 ms |
-| Cache hit | < 1 ms |
-| End-to-end (provider call included) | ~1.3-1.5 s |
-| Index build (7-file repo) | 0.02 s |
-| Index size (9 files / 41 chunks) | 104 KB |
+| Metric | p50 | p95 | max |
+|---|---|---|---|
+| BM25 search (k=8, 16 chunks) | 0.41 ms | 0.98 ms | 1.52 ms |
+| `build_context` (query + search + budget) | 0.94 ms | 1.39 ms | 1.56 ms |
+| Gateway overhead (cache miss, mock provider) | 0.81 ms | 1.20 ms | 1.28 ms |
+| Gateway cache hit | 0.85 ms | 1.73 ms | 1.82 ms |
+| End-to-end (real provider, n=91) | 1038 ms | 10086 ms | 17798 ms |
 
-> TODO: replace with `python bench.py` output (p50/p95) and real cache hit rate from
-> `logs/requests.jsonl`.
+Cache hit rate: 47.7% over 174 logged completions (measured during development, so
+inflated by repeated test prompts).
 
-The end-to-end number is dominated by the free-tier LLM call. Retrieval was deliberately
-kept off the critical path for cache hits.
+The end-to-end number is dominated by the free-tier LLM call. The backend adds under
+1 ms to a ~1 s model call. The p95 tail is provider variance, not retrieval: the slowest
+logged completions took 10-18 s against a 20 s timeout.
 
 ---
 
@@ -166,7 +179,7 @@ Kept here on purpose — these were the real engineering problems.
 ## Run locally
 
 ```powershell
-cd ai-auto-complete\backend
+cd "W:\Documents\Default Project\ai-auto-complete\backend"
 uv venv
 uv pip install fastapi uvicorn httpx python-dotenv
 ```
@@ -187,7 +200,7 @@ RAG=1
 Index a repository, then inspect retrieval:
 
 ```powershell
-cd ..
+cd "W:\Documents\Default Project\ai-auto-complete"
 .\backend\.venv\Scripts\python.exe -m rag.indexer "W:\path\to\repo"
 .\backend\.venv\Scripts\python.exe -m rag.search "upload file" --lang python -k 3
 ```
