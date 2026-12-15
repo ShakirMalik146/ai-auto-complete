@@ -55,6 +55,8 @@ async def upload(
 file: UploadFile = File(...),
 ):
 
+```
+
 ---
 
 ## Request lifecycle
