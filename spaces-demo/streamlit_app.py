@@ -1,7 +1,9 @@
+import hashlib
 import json
 import os
 import sys
 import time
+import uuid
 from contextlib import closing
 from pathlib import Path
 
@@ -20,12 +22,26 @@ DEMO_REPO = ROOT / "demo_repo"
 MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 URL = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent"
 
+MAX_PREFIX = 4000
+MAX_SUFFIX = 1000
+MAX_QUESTION = 500
+MAX_QUERY = 200
+MAX_LINES = 200
+
+SESSION_PER_MINUTE = 6
+DAILY_BUDGET = 300
+
+CACHE_TTL = 600
+
 DEFAULT_PREFIX = (
     "from fastapi import APIRouter, UploadFile, File, Form\n\n"
     "router = APIRouter()\n\n\n"
     '@router.post("/upload")\n'
     "async def upload_file(\n    "
 )
+
+_usage = {"day": "", "count": 0, "sessions": {}}
+_response_cache = {}
 
 
 def api_key():
@@ -49,6 +65,40 @@ def ensure_index():
     return True
 
 
+def rate_limit(sid):
+    today = time.strftime("%Y-%m-%d")
+    if _usage["day"] != today:
+        _usage["day"] = today
+        _usage["count"] = 0
+        _usage["sessions"].clear()
+    if _usage["count"] >= DAILY_BUDGET:
+        return f"the public demo hit its daily budget of {DAILY_BUDGET} model calls, try tomorrow"
+    bucket = _usage["sessions"].setdefault(sid, {"window": time.time(), "hits": 0})
+    if time.time() - bucket["window"] > 60:
+        bucket["window"] = time.time()
+        bucket["hits"] = 0
+    if bucket["hits"] >= SESSION_PER_MINUTE:
+        return "too many requests from this session, wait a minute"
+    bucket["hits"] += 1
+    _usage["count"] += 1
+    return None
+
+
+def cached_complete(prefix, suffix, language, rag_on):
+    digest = hashlib.sha256(
+        f"{prefix}\x00{suffix}\x00{language}\x00{rag_on}".encode("utf-8")
+    ).hexdigest()
+    entry = _response_cache.get(digest)
+    if entry and time.time() - entry[0] < CACHE_TTL:
+        return entry[1], True
+    error = rate_limit(st.session_state.sid)
+    if error:
+        return error, False
+    out = run_autocomplete(prefix, suffix, language, rag_on)
+    _response_cache[digest] = (time.time(), out)
+    return out, False
+
+
 def clean(text):
     text = text.replace("\r\n", "\n").lstrip("\n").rstrip()
     if text.startswith("```"):
@@ -65,7 +115,7 @@ def clean(text):
 def call_gemini(payload):
     res = httpx.post(URL, json=payload, headers={"x-goog-api-key": KEY}, timeout=30)
     if res.status_code != 200:
-        raise RuntimeError(f"gemini error {res.status_code}: {res.text[:200]}")
+        raise RuntimeError(f"model error {res.status_code}, try again later")
     return res.json()
 
 
@@ -94,6 +144,8 @@ def completion_prompt(prefix, suffix, context):
 
 def run_autocomplete(prefix, suffix, language, rag_on):
     started = time.perf_counter()
+    prefix = prefix[:MAX_PREFIX]
+    suffix = suffix[:MAX_SUFFIX]
     language = language or ""
     context = build_context(prefix, lang=language or None) if rag_on else ""
     if KEY:
@@ -115,8 +167,9 @@ def run_autocomplete(prefix, suffix, language, rag_on):
 
 
 def tool_search(args):
+    query = args.get("query", "")[:MAX_QUERY]
     with closing(open_db(DB)) as conn:
-        hits = search(conn, args.get("query", ""), k=5)
+        hits = search(conn, query, k=5)
     return {
         "results": [
             {
@@ -134,12 +187,19 @@ def tool_read(args):
     rel = args.get("path", "").strip()
     if rel.startswith(DEMO_REPO.name + "/"):
         rel = rel[len(DEMO_REPO.name) + 1:]
-    path = (DEMO_REPO / rel).resolve()
-    if not str(path).startswith(str(DEMO_REPO.resolve())) or not path.is_file():
+    root = DEMO_REPO.resolve()
+    path = (root / rel).resolve()
+    try:
+        path.relative_to(root)
+    except ValueError:
+        return {"error": "path outside the indexed repo"}
+    if not path.is_file():
         return {"error": f"file not found: {rel}"}
     lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     start = max(1, int(args.get("start_line", 1)))
     end = min(len(lines), int(args.get("end_line", start + 80)))
+    if end - start > MAX_LINES:
+        end = start + MAX_LINES
     return {"path": rel, "lines": "\n".join(lines[start - 1:end])}
 
 
@@ -184,6 +244,7 @@ AGENT_SYSTEM = (
 
 def run_agent(question):
     trace = []
+    question = question[:MAX_QUESTION]
     if not KEY:
         hits = tool_search({"query": question})["results"]
         lines = [f"- `{h['path']}:{h['lines']}`" for h in hits]
@@ -205,7 +266,9 @@ def run_agent(question):
             return (answer or "(empty answer)"), "\n".join(trace)
         name = call["name"]
         args = call.get("args", {})
-        result = TOOLS_IMPL.get(name, lambda a: {"error": "unknown tool"})(args)
+        if name not in TOOLS_IMPL:
+            return "tool not allowed", "\n".join(trace)
+        result = TOOLS_IMPL[name](args)
         trace.append(f"step {step + 1}: {name}({json.dumps(args)})")
         contents.append(candidates[0]["content"])
         contents.append({"role": "user", "parts": [
@@ -215,6 +278,9 @@ def run_agent(question):
 
 
 st.set_page_config(page_title="Repo-Aware Code Assistant", page_icon="🧩")
+if "sid" not in st.session_state:
+    st.session_state.sid = uuid.uuid4().hex
+
 st.title("Repo-Aware Code Assistant")
 st.caption(
     "An agent grounded in its own source code: the indexed repo you are querying is"
@@ -225,7 +291,11 @@ if not KEY:
 
 ensure_index()
 info = index_stats(DB)
-st.caption(f"index: {info['files']} files · {info['chunks']} chunks · rebuilt at startup")
+st.caption(
+    f"index: {info['files']} files · {info['chunks']} chunks · security: inputs trimmed,"
+    f" {SESSION_PER_MINUTE}/min per session, {DAILY_BUDGET}/day global budget,"
+    f" {CACHE_TTL // 60} min response cache, sandboxed file reads, key server-side only"
+)
 
 tab1, tab2 = st.tabs(["Autocomplete", "Ask your repo"])
 
@@ -236,8 +306,7 @@ with tab1:
     language = col1.selectbox("Language", ["python", ""], index=0)
     rag_on = col2.checkbox("Inject retrieved repo context", value=True)
     if st.button("Complete", type="primary"):
-        with st.spinner("completing..."):
-            text, context, ms = run_autocomplete(prefix, suffix, language, rag_on)
+        text, context, ms = cached_complete(prefix, suffix, language, rag_on)
         st.markdown("**Completion**")
         st.code(text, language=language or "text")
         st.markdown("**Retrieved context**")
@@ -251,8 +320,17 @@ with tab2:
         height=70,
     )
     if st.button("Ask", type="primary"):
-        with st.spinner("agent working..."):
-            answer, trace = run_agent(question)
-        st.markdown(answer)
-        st.markdown("**Agent tool trace**")
-        st.code(trace or "(no tool calls)")
+        error = rate_limit(st.session_state.sid)
+        if error:
+            st.error(error)
+        else:
+            with st.spinner("agent working..."):
+                answer, trace = run_agent(question)
+            st.markdown(answer)
+            st.markdown("**Agent tool trace**")
+            st.code(trace or "(no tool calls)")
+
+st.caption(
+    "no admin routes exist on this app: there is no privileged page behind any URL,"
+    " and the model key never reaches the browser"
+)
