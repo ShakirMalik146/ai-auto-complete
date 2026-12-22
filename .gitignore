@@ -12,6 +12,10 @@ venv/
 
 rag/index.sqlite3
 rag/index.sqlite3-*
+spaces-demo/rag/index.sqlite3
+spaces-demo/rag/index.sqlite3-*
+spaces-demo/server.out
+spaces-demo/server.err
 
 backend/logs/
 backend/server.out
