@@ -113,7 +113,10 @@ def clean(text):
 
 
 def call_gemini(payload):
-    res = httpx.post(URL, json=payload, headers={"x-goog-api-key": KEY}, timeout=30)
+    try:
+        res = httpx.post(URL, json=payload, headers={"x-goog-api-key": KEY}, timeout=30)
+    except httpx.HTTPError:
+        raise RuntimeError("model unreachable, try again later")
     if res.status_code != 200:
         raise RuntimeError(f"model error {res.status_code}, try again later")
     return res.json()
@@ -183,6 +186,13 @@ def tool_search(args):
     }
 
 
+def to_int(value, default):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def tool_read(args):
     rel = args.get("path", "").strip()
     if rel.startswith(DEMO_REPO.name + "/"):
@@ -196,8 +206,9 @@ def tool_read(args):
     if not path.is_file():
         return {"error": f"file not found: {rel}"}
     lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    start = max(1, int(args.get("start_line", 1)))
-    end = min(len(lines), int(args.get("end_line", start + 80)))
+    start = max(1, to_int(args.get("start_line"), 1))
+    end = to_int(args.get("end_line"), start + 80)
+    end = max(start, min(len(lines), end))
     if end - start > MAX_LINES:
         end = start + MAX_LINES
     return {"path": rel, "lines": "\n".join(lines[start - 1:end])}
@@ -289,13 +300,19 @@ st.caption(
 if not KEY:
     st.warning("mock mode: no GEMINI_API_KEY secret set — agent answers from raw BM25 hits")
 
-ensure_index()
-info = index_stats(DB)
-st.caption(
-    f"index: {info['files']} files · {info['chunks']} chunks · security: inputs trimmed,"
-    f" {SESSION_PER_MINUTE}/min per session, {DAILY_BUDGET}/day global budget,"
-    f" {CACHE_TTL // 60} min response cache, sandboxed file reads, key server-side only"
-)
+try:
+    ensure_index()
+    info = index_stats(DB)
+    index_line = (
+        f"index: {info['files']} files · {info['chunks']} chunks · security: inputs trimmed,"
+        f" {SESSION_PER_MINUTE}/min per session, {DAILY_BUDGET}/day global budget,"
+        f" {CACHE_TTL // 60} min response cache, sandboxed file reads, key server-side only"
+    )
+except Exception:
+    index_line = ""
+    st.error("the index could not be opened, restart the app")
+    st.stop()
+st.caption(index_line)
 
 tab1, tab2 = st.tabs(["Autocomplete", "Ask your repo"])
 
@@ -306,12 +323,16 @@ with tab1:
     language = col1.selectbox("Language", ["python", ""], index=0)
     rag_on = col2.checkbox("Inject retrieved repo context", value=True)
     if st.button("Complete", type="primary"):
-        text, context, ms, cached = cached_complete(prefix, suffix, language, rag_on)
-        st.markdown("**Completion**")
-        st.code(text, language=language or "text")
-        st.markdown("**Retrieved context**")
-        st.code(context)
-        st.caption(f"{ms} ms" + (" · served from cache" if cached else ""))
+        try:
+            text, context, ms, cached = cached_complete(prefix, suffix, language, rag_on)
+        except Exception:
+            st.error("internal error, please try again")
+        else:
+            st.markdown("**Completion**")
+            st.code(text, language=language or "text")
+            st.markdown("**Retrieved context**")
+            st.code(context)
+            st.caption(f"{ms} ms" + (" · served from cache" if cached else ""))
 
 with tab2:
     question = st.text_area(
@@ -324,11 +345,15 @@ with tab2:
         if error:
             st.error(error)
         else:
-            with st.spinner("agent working..."):
-                answer, trace = run_agent(question)
-            st.markdown(answer)
-            st.markdown("**Agent tool trace**")
-            st.code(trace or "(no tool calls)")
+            try:
+                with st.spinner("agent working..."):
+                    answer, trace = run_agent(question)
+            except Exception:
+                st.error("internal error, please try again")
+            else:
+                st.markdown(answer)
+                st.markdown("**Agent tool trace**")
+                st.code(trace or "(no tool calls)")
 
 st.caption(
     "no admin routes exist on this app: there is no privileged page behind any URL,"

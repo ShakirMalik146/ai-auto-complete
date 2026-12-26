@@ -121,16 +121,31 @@ def tool_search(args):
     }
 
 
+def to_int(value, default):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def tool_read(args):
     rel = args.get("path", "").strip()
     if rel.startswith(DEMO_REPO.name + "/"):
         rel = rel[len(DEMO_REPO.name) + 1:]
-    path = (DEMO_REPO / rel).resolve()
-    if not str(path).startswith(str(DEMO_REPO.resolve())) or not path.is_file():
+    root = DEMO_REPO.resolve()
+    path = (root / rel).resolve()
+    try:
+        path.relative_to(root)
+    except ValueError:
+        return {"error": "path outside the indexed repo"}
+    if not path.is_file():
         return {"error": f"file not found: {rel}"}
     lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    start = max(1, int(args.get("start_line", 1)))
-    end = min(len(lines), int(args.get("end_line", start + 80)))
+    start = max(1, to_int(args.get("start_line"), 1))
+    end = to_int(args.get("end_line"), start + 80)
+    end = max(start, min(len(lines), end))
+    if end - start > MAX_LINES:
+        end = start + MAX_LINES
     return {"path": rel, "lines": "\n".join(lines[start - 1:end])}
 
 
