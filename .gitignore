@@ -16,6 +16,8 @@ spaces-demo/rag/index.sqlite3
 spaces-demo/rag/index.sqlite3-*
 spaces-demo/server.out
 spaces-demo/server.err
+spaces-demo/st.out
+spaces-demo/st.err
 
 backend/logs/
 backend/server.out
