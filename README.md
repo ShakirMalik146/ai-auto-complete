@@ -33,6 +33,26 @@ Retrieval cost is real but small:
 
 ---
 
+## Try it in the browser
+
+A web version lives in `spaces-demo/` (Streamlit). Two tabs: autocomplete that shows
+the completion next to the exact chunks retrieved for it (RAG on/off toggle), and an
+agent that answers questions about the codebase using two tools — BM25 search and a
+file reader — with every tool call printed on screen. The demo indexes this project's
+own source, so asking "where is BM25's idf computed?" makes it quote itself.
+
+---
+
+## Security
+
+The public demo holds a model key, so it's hardened: 6 req/min per visitor plus a
+shared 300/day budget, a 10-minute response cache, input caps on everything, a
+sandboxed file reader (8/8 path traversal attempts blocked), a two-tool allowlist for
+the agent, clean errors instead of tracebacks, and the key kept server-side. No admin
+routes exist — nothing privileged sits behind any URL.
+
+---
+
 ## What it does
 
 - **`POST /v1/completions`** — OpenAI-compatible endpoint that the Continue extension
@@ -42,6 +62,8 @@ Retrieval cost is real but small:
 - **Context injection** — at completion time, the gateway builds a query from the code
   around the cursor, retrieves the top 6 chunks, and puts them in a `<repo_context>`
   block in the prompt.
+- **Repo Q&A agent** — the same index powers a function-calling agent (`search_code`,
+  `read_file`) that answers questions about a codebase with citations.
 
 The result is a suggestion that follows the conventions of *your* codebase instead of
 generic boilerplate:
@@ -163,6 +185,14 @@ Kept here on purpose — these were the real engineering problems.
    subset.
 5. **Two repos collided on `app/main.py`.** Cause: paths stored relative to root. Fix:
    prefix paths with the repository name.
+6. **Gemini 400s on tool calls.** Cause: newer models attach a thought_signature that
+   must be echoed back untouched. Fix: send the model's turn back as received.
+7. **The model sent "abc" instead of a line number and the demo crashed.** Fix: safe
+   int parsing with clamped defaults.
+8. **Network errors showed raw tracebacks.** Fix: all failures return one clean
+   sentence.
+9. **Hugging Face began charging for Gradio Spaces (402).** Fix: moved to Streamlit
+   Community Cloud; deploy script kept as a record.
 
 ---
 
@@ -175,6 +205,18 @@ Kept here on purpose — these were the real engineering problems.
 - Language detection for filtering is Python-only; other languages search unfiltered.
 - The cache key ignores retrieved context, so a changed index can serve a stale answer
   for up to 120 s.
+
+---
+
+## Tests
+
+33 tests across the gateway, indexer and retrieval. No mocks of the code under test;
+index tests run in tmp_path only.
+
+```
+python -m pytest -q
+33 passed
+```
 
 ---
 
@@ -211,6 +253,6 @@ cd "W:\Documents\Default Project\ai-auto-complete"
 
 ## Stack
 
-Python 3.14 · FastAPI · Pydantic · httpx · SQLite · uv · Continue (editor extension)
+Python 3.14 · FastAPI · Streamlit · Gradio · Pydantic · httpx · SQLite · pytest · uv · Continue (editor extension)
 
 No RAG framework, no vector database, no ORM.
