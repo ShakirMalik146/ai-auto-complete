@@ -90,13 +90,13 @@ def cached_complete(prefix, suffix, language, rag_on):
     ).hexdigest()
     entry = _response_cache.get(digest)
     if entry and time.time() - entry[0] < CACHE_TTL:
-        return entry[1], True
+        return *entry[1], True
     error = rate_limit(st.session_state.sid)
     if error:
-        return error, False
+        return error, "(blocked by rate limit)", 0, False
     out = run_autocomplete(prefix, suffix, language, rag_on)
     _response_cache[digest] = (time.time(), out)
-    return out, False
+    return *out, False
 
 
 def clean(text):
@@ -306,12 +306,12 @@ with tab1:
     language = col1.selectbox("Language", ["python", ""], index=0)
     rag_on = col2.checkbox("Inject retrieved repo context", value=True)
     if st.button("Complete", type="primary"):
-        text, context, ms = cached_complete(prefix, suffix, language, rag_on)
+        text, context, ms, cached = cached_complete(prefix, suffix, language, rag_on)
         st.markdown("**Completion**")
         st.code(text, language=language or "text")
         st.markdown("**Retrieved context**")
         st.code(context)
-        st.caption(f"{ms} ms")
+        st.caption(f"{ms} ms" + (" · served from cache" if cached else ""))
 
 with tab2:
     question = st.text_area(
